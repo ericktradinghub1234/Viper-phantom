@@ -1,0 +1,790 @@
+//+------------------------------------------------------------------+
+//| VIPER PHANTOM v4.0 - EXNESS EDITION                              |
+//| Automatic single-chart Forex Expert Advisor                      |
+//+------------------------------------------------------------------+
+#property strict
+#property version "4.00"
+#property description "VIPER PHANTOM v4.0 - Automatic Forex EA"
+
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+//====================== INPUT SETTINGS =============================
+
+input group "GENERAL SETTINGS"
+input string EA_Version = "VIPER PHANTOM v4.0";
+input int MagicNumber = 777888;
+input int MaxDeviationPoints = 30;
+
+input group "RISK MANAGEMENT"
+input double RiskPercent = 1.0;
+input double SL_Pips = 15.0;
+input double TP_Pips = 25.0;
+input double MaxSpreadPips = 3.5;
+input int MaxTradesPerDay = 5;
+input int EntryCooldownSeconds = 90;
+
+input group "STRATEGY SETTINGS"
+input ENUM_TIMEFRAMES TradingTimeframe = PERIOD_M5;
+input int FastEMA = 9;
+input int SlowEMA = 21;
+input int RSIPeriod = 14;
+input double BuyRSI = 55.0;
+input double SellRSI = 45.0;
+
+input group "BREAK EVEN AND TRAILING"
+input bool UseBE = true;
+input double BE_Trigger_Pips = 10.0;
+input double BE_Lock_Pips = 0.5;
+input bool UseTrailing = true;
+input double TS_Trigger_Pips = 15.0;
+input double TS_Distance_Pips = 5.0;
+input double TS_Step_Pips = 5.0;
+
+input group "ACCOUNT PROTECTION"
+input double MaxDailyLossPercent = 5.0;
+input double MaxDailyProfitPercent = 10.0;
+input double MaxEquityDrawdownPercent = 10.0;
+input bool CloseOnDailyLimit = true;
+
+input group "TRADING SESSION"
+input bool UseTradingSession = true;
+input int SessionStartHour = 8;
+input int SessionEndHour = 18;
+
+input group "TIME BLACKOUT (UTC)"
+input bool UseTimeBlackout = false;
+
+input group "TELEGRAM NOTIFICATIONS"
+input string TelegramToken = "";
+input string TelegramChatID = "";
+
+//====================== GLOBAL VARIABLES ===========================
+
+int rsiHandle = INVALID_HANDLE;
+int fastHandle = INVALID_HANDLE;
+int slowHandle = INVALID_HANDLE;
+
+datetime lastTradeTime = 0;
+datetime lastBarTime = 0;
+datetime currentDay = 0;
+
+bool emergencyLocked = false;
+
+//====================== INITIALIZATION =============================
+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(MaxDeviationPoints);
+   trade.SetTypeFillingBySymbol(_Symbol);
+
+   fastHandle = iMA(
+      _Symbol, TradingTimeframe, FastEMA,
+      0, MODE_EMA, PRICE_CLOSE
+   );
+
+   slowHandle = iMA(
+      _Symbol, TradingTimeframe, SlowEMA,
+      0, MODE_EMA, PRICE_CLOSE
+   );
+
+   rsiHandle = iRSI(
+      _Symbol, TradingTimeframe, RSIPeriod,
+      PRICE_CLOSE
+   );
+
+   if(fastHandle == INVALID_HANDLE ||
+      slowHandle == INVALID_HANDLE ||
+      rsiHandle == INVALID_HANDLE)
+   {
+      Print("VIPER: Indicator initialization failed.");
+      return INIT_FAILED;
+   }
+
+   currentDay = GetDayStart();
+
+   SendTelegram(
+      "VIPER PHANTOM v4.0 ONLINE\n"
+      "Symbol: " + _Symbol +
+      "\nTimeframe: M5" +
+      "\nBalance: " +
+      DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE),2)
+   );
+
+   Print("VIPER PHANTOM v4.0 initialized on ",_Symbol);
+
+   return INIT_SUCCEEDED;
+}
+
+//====================== DEINITIALIZATION ===========================
+
+void OnDeinit(const int reason)
+{
+   if(fastHandle != INVALID_HANDLE)
+      IndicatorRelease(fastHandle);
+
+   if(slowHandle != INVALID_HANDLE)
+      IndicatorRelease(slowHandle);
+
+   if(rsiHandle != INVALID_HANDLE)
+      IndicatorRelease(rsiHandle);
+
+   Comment("");
+}
+
+//====================== MAIN ENGINE ================================
+
+void OnTick()
+{
+   ResetDailyLock();
+
+   // Manage existing trades first.
+   ManageTrades();
+
+   if(emergencyLocked)
+      return;
+
+   // Account-wide emergency equity protection.
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
+
+   if(balance > 0 &&
+      equity <= balance *
+      (1.0 - MaxEquityDrawdownPercent / 100.0))
+   {
+      emergencyLocked = true;
+      CloseEApositions();
+
+      SendTelegram(
+         "VIPER EMERGENCY EQUITY STOP\n"
+         "Symbol: " + _Symbol +
+         "\nEquity: " + DoubleToString(equity,2)
+      );
+
+      return;
+   }
+
+   // Daily performance protection.
+   double dailyNet = GetDailyNetProfit();
+   double dayBalance = GetDayStartBalance();
+
+   if(dayBalance <= 0)
+      return;
+
+   double lossLimit =
+      dayBalance * MaxDailyLossPercent / 100.0;
+
+   double profitLimit =
+      dayBalance * MaxDailyProfitPercent / 100.0;
+
+   if(dailyNet <= -lossLimit)
+   {
+      Comment("VIPER: DAILY LOSS LIMIT");
+
+      if(CloseOnDailyLimit)
+         CloseEApositions();
+
+      return;
+   }
+
+   if(dailyNet >= profitLimit)
+   {
+      Comment("VIPER: DAILY PROFIT TARGET");
+
+      if(CloseOnDailyLimit)
+         CloseEApositions();
+
+      return;
+   }
+
+   if(CountTodayTrades() >= MaxTradesPerDay)
+   {
+      Comment("VIPER: MAX DAILY TRADES REACHED");
+      return;
+   }
+
+   if(UseTradingSession && !IsTradingSession())
+   {
+      Comment("VIPER: OUTSIDE TRADING SESSION");
+      return;
+   }
+
+   if(UseTimeBlackout && IsNewsTime())
+   {
+      Comment("VIPER: TIME BLACKOUT");
+      return;
+   }
+
+   if(GetSpreadPips() > MaxSpreadPips)
+   {
+      Comment("VIPER: SPREAD TOO HIGH");
+      return;
+   }
+
+   if(TimeCurrent() - lastTradeTime < EntryCooldownSeconds)
+      return;
+
+   // Only one position for this EA on this chart symbol.
+   if(HasOpenPosition())
+      return;
+
+   // Trade only once per new candle.
+   if(!IsNewBar())
+      return;
+
+   // Read indicator values from the previous closed candle.
+   double fast[1], slow[1], rsi[1];
+
+   if(CopyBuffer(fastHandle,0,1,1,fast) != 1)
+      return;
+
+   if(CopyBuffer(slowHandle,0,1,1,slow) != 1)
+      return;
+
+   if(CopyBuffer(rsiHandle,0,1,1,rsi) != 1)
+      return;
+
+   double previousClose = iClose(
+      _Symbol, TradingTimeframe, 1
+   );
+
+   if(previousClose <= 0)
+      return;
+
+   double lot = CalculateLot();
+
+   if(lot <= 0)
+   {
+      Comment("VIPER: RISK TOO SMALL FOR MINIMUM LOT");
+      return;
+   }
+
+   // BUY CONDITION
+   if(previousClose > fast[0] &&
+      fast[0] > slow[0] &&
+      rsi[0] >= BuyRSI)
+   {
+      OpenTrade(ORDER_TYPE_BUY,lot);
+   }
+
+   // SELL CONDITION
+   else if(previousClose < fast[0] &&
+           fast[0] < slow[0] &&
+           rsi[0] <= SellRSI)
+   {
+      OpenTrade(ORDER_TYPE_SELL,lot);
+   }
+}
+
+//====================== OPEN TRADES ================================
+
+void OpenTrade(ENUM_ORDER_TYPE type,double lot)
+{
+   double pip = PipSize();
+
+   double ask = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol,SYMBOL_BID);
+
+   double price = (type == ORDER_TYPE_BUY) ? ask : bid;
+
+   double sl,tp;
+
+   if(type == ORDER_TYPE_BUY)
+   {
+      sl = NormalizeDouble(price - SL_Pips*pip,_Digits);
+      tp = NormalizeDouble(price + TP_Pips*pip,_Digits);
+   }
+   else
+   {
+      sl = NormalizeDouble(price + SL_Pips*pip,_Digits);
+      tp = NormalizeDouble(price - TP_Pips*pip,_Digits);
+   }
+
+   if(!CheckStops(price,sl,tp))
+      return;
+
+   bool result = false;
+
+   if(type == ORDER_TYPE_BUY)
+      result = trade.Buy(
+         lot,_Symbol,0,sl,tp,"VIPER PHANTOM v4.0 BUY"
+      );
+   else
+      result = trade.Sell(
+         lot,_Symbol,0,sl,tp,"VIPER PHANTOM v4.0 SELL"
+      );
+
+   if(result && IsTradeSuccessful())
+   {
+      lastTradeTime = TimeCurrent();
+
+      SendTelegram(
+         "VIPER PHANTOM v4.0 TRADE OPENED\n"
+         "Symbol: " + _Symbol +
+         "\nDirection: " +
+         (type == ORDER_TYPE_BUY ? "BUY" : "SELL") +
+         "\nLot: " + DoubleToString(lot,2) +
+         "\nSL: " + DoubleToString(sl,_Digits) +
+         "\nTP: " + DoubleToString(tp,_Digits)
+      );
+   }
+   else
+   {
+      Print("Trade failed: ",trade.ResultRetcodeDescription());
+   }
+}
+
+//====================== TRADE MANAGEMENT ===========================
+
+void ManageTrades()
+{
+   for(int i=PositionsTotal()-1; i>=0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      long type = PositionGetInteger(POSITION_TYPE);
+
+      double open = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl = PositionGetDouble(POSITION_SL);
+      double tp = PositionGetDouble(POSITION_TP);
+
+      double bid = SymbolInfoDouble(_Symbol,SYMBOL_BID);
+      double ask = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+
+      double current = (type == POSITION_TYPE_BUY) ? bid : ask;
+
+      double profitPips = (type == POSITION_TYPE_BUY)
+         ? (current-open)/PipSize()
+         : (open-current)/PipSize();
+
+      double newSL = sl;
+      bool modify = false;
+
+      // BREAK EVEN
+      if(UseBE && profitPips >= BE_Trigger_Pips)
+      {
+         double be = (type == POSITION_TYPE_BUY)
+            ? open + BE_Lock_Pips*PipSize()
+            : open - BE_Lock_Pips*PipSize();
+
+         be = NormalizeDouble(be,_Digits);
+
+         if(type == POSITION_TYPE_BUY &&
+            (sl == 0 || be > sl))
+         {
+            newSL = be;
+            modify = true;
+         }
+
+         if(type == POSITION_TYPE_SELL &&
+            (sl == 0 || be < sl))
+         {
+            newSL = be;
+            modify = true;
+         }
+      }
+
+      // TRAILING STOP
+      if(UseTrailing && profitPips >= TS_Trigger_Pips)
+      {
+         double trail = (type == POSITION_TYPE_BUY)
+            ? current - TS_Distance_Pips*PipSize()
+            : current + TS_Distance_Pips*PipSize();
+
+         trail = NormalizeDouble(trail,_Digits);
+
+         if(type == POSITION_TYPE_BUY &&
+            (newSL == 0 || trail > newSL +
+             TS_Step_Pips*PipSize()))
+         {
+            newSL = trail;
+            modify = true;
+         }
+
+         if(type == POSITION_TYPE_SELL &&
+            (newSL == 0 || trail < newSL -
+             TS_Step_Pips*PipSize()))
+         {
+            newSL = trail;
+            modify = true;
+         }
+      }
+
+      if(modify && IsValidModification(type,newSL))
+      {
+         if(!trade.PositionModify(ticket,newSL,tp))
+            Print("SL modification failed: ",
+                  trade.ResultRetcodeDescription());
+      }
+   }
+}
+
+//====================== DYNAMIC LOT SIZE ============================
+
+double CalculateLot()
+{
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+
+   double riskMoney = balance * RiskPercent / 100.0;
+
+   double entry = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   double stop = entry - SL_Pips*PipSize();
+
+   double calculatedLoss = 0;
+
+   if(!OrderCalcProfit(
+      ORDER_TYPE_BUY,_Symbol,1.0,
+      entry,stop,calculatedLoss))
+      return 0;
+
+   calculatedLoss = MathAbs(calculatedLoss);
+
+   if(calculatedLoss <= 0)
+      return 0;
+
+   double lot = riskMoney/calculatedLoss;
+
+   double minLot = SymbolInfoDouble(
+      _Symbol,SYMBOL_VOLUME_MIN
+   );
+
+   double maxLot = SymbolInfoDouble(
+      _Symbol,SYMBOL_VOLUME_MAX
+   );
+
+   double step = SymbolInfoDouble(
+      _Symbol,SYMBOL_VOLUME_STEP
+   );
+
+   if(step <= 0 || lot < minLot)
+      return 0;
+
+   lot = MathMin(lot,maxLot);
+   lot = MathFloor(lot/step)*step;
+
+   int digits = 2;
+
+   if(step >= 1.0) digits = 0;
+   else if(step >= 0.1) digits = 1;
+   else if(step >= 0.01) digits = 2;
+   else if(step >= 0.001) digits = 3;
+   else digits = 4;
+
+   return NormalizeDouble(lot,digits);
+}
+
+//====================== DAILY PROFIT AND LOSS ======================
+
+datetime GetDayStart()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(),dt);
+
+   dt.hour = 0;
+   dt.min = 0;
+   dt.sec = 0;
+
+   return StructToTime(dt);
+}
+
+void ResetDailyLock()
+{
+   datetime today = GetDayStart();
+
+   if(today != currentDay)
+   {
+      currentDay = today;
+      emergencyLocked = false;
+   }
+}
+
+double GetDailyClosedProfit()
+{
+   double result = 0;
+
+   if(!HistorySelect(GetDayStart(),TimeCurrent()))
+      return 0;
+
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+
+      if(ticket == 0)
+         continue;
+
+      if(HistoryDealGetInteger(ticket,DEAL_MAGIC) != MagicNumber)
+         continue;
+
+      if(HistoryDealGetString(ticket,DEAL_SYMBOL) != _Symbol)
+         continue;
+
+      result += HistoryDealGetDouble(ticket,DEAL_PROFIT);
+      result += HistoryDealGetDouble(ticket,DEAL_SWAP);
+      result += HistoryDealGetDouble(ticket,DEAL_COMMISSION);
+      result += HistoryDealGetDouble(ticket,DEAL_FEE);
+   }
+
+   return result;
+}
+
+double GetDailyFloatingProfit()
+{
+   double result = 0;
+
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      result += PositionGetDouble(POSITION_PROFIT);
+      result += PositionGetDouble(POSITION_SWAP);
+   }
+
+   return result;
+}
+
+double GetDailyNetProfit()
+{
+   return GetDailyClosedProfit() + GetDailyFloatingProfit();
+}
+
+double GetDayStartBalance()
+{
+   return AccountInfoDouble(ACCOUNT_BALANCE)
+          - GetDailyClosedProfit();
+}
+
+//====================== TRADE COUNT =================================
+
+int CountTodayTrades()
+{
+   int count = 0;
+
+   if(!HistorySelect(GetDayStart(),TimeCurrent()))
+      return 0;
+
+   for(int i=0;i<HistoryDealsTotal();i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+
+      if(ticket == 0)
+         continue;
+
+      if(HistoryDealGetInteger(ticket,DEAL_MAGIC) != MagicNumber)
+         continue;
+
+      if(HistoryDealGetString(ticket,DEAL_SYMBOL) != _Symbol)
+         continue;
+
+      if(HistoryDealGetInteger(ticket,DEAL_ENTRY) == DEAL_ENTRY_IN)
+         count++;
+   }
+
+   return count;
+}
+
+//====================== POSITION UTILITIES ==========================
+
+bool HasOpenPosition()
+{
+   for(int i=0;i<PositionsTotal();i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetInteger(POSITION_MAGIC) == MagicNumber &&
+         PositionGetString(POSITION_SYMBOL) == _Symbol)
+         return true;
+   }
+
+   return false;
+}
+
+void CloseEApositions()
+{
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if(!trade.PositionClose(ticket))
+         Print("Close failed: ",trade.ResultRetcodeDescription());
+   }
+}
+
+//====================== PRICE AND VALIDATION ========================
+
+double PipSize()
+{
+   if(_Digits == 3 || _Digits == 5)
+      return _Point*10;
+
+   return _Point;
+}
+
+double GetSpreadPips()
+{
+   double ask = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol,SYMBOL_BID);
+
+   return (ask-bid)/PipSize();
+}
+
+bool CheckStops(double price,double sl,double tp)
+{
+   double minDistance =
+      SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
+
+   if(MathAbs(price-sl) < minDistance ||
+      MathAbs(price-tp) < minDistance)
+   {
+      Print("Invalid SL/TP distance.");
+      return false;
+   }
+
+   return true;
+}
+
+bool IsValidModification(long type,double sl)
+{
+   double bid = SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+
+   double minimum =
+      SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
+
+   if(type == POSITION_TYPE_BUY)
+      return sl < bid && (bid-sl) >= minimum;
+
+   return sl > ask && (sl-ask) >= minimum;
+}
+
+bool IsTradeSuccessful()
+{
+   uint code = trade.ResultRetcode();
+
+   return code == TRADE_RETCODE_DONE ||
+          code == TRADE_RETCODE_DONE_PARTIAL ||
+          code == TRADE_RETCODE_PLACED;
+}
+
+//====================== NEW CANDLE =================================
+
+bool IsNewBar()
+{
+   datetime bar = iTime(_Symbol,TradingTimeframe,0);
+
+   if(bar == 0 || bar == lastBarTime)
+      return false;
+
+   lastBarTime = bar;
+   return true;
+}
+
+//====================== TRADING SESSION =============================
+
+bool IsTradingSession()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(),dt);
+
+   if(SessionStartHour == SessionEndHour)
+      return true;
+
+   if(SessionStartHour < SessionEndHour)
+      return dt.hour >= SessionStartHour &&
+             dt.hour < SessionEndHour;
+
+   return dt.hour >= SessionStartHour ||
+          dt.hour < SessionEndHour;
+}
+
+// Fixed UTC blackout windows, NOT a live economic calendar.
+bool IsNewsTime()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeGMT(),dt);
+
+   if((dt.hour == 12 && dt.min >= 25 && dt.min <= 35) ||
+      (dt.hour == 15 && dt.min >= 25 && dt.min <= 35))
+      return true;
+
+   return false;
+}
+
+//====================== TELEGRAM ===================================
+
+void SendTelegram(string message)
+{
+   if(TelegramToken == "" || TelegramChatID == "")
+      return;
+
+   string url =
+      "https://api.telegram.org/bot" +
+      TelegramToken + "/sendMessage";
+
+   StringReplace(message,"\\","\\\\");
+   StringReplace(message,"\"","\\\"");
+   StringReplace(message,"\r","");
+   StringReplace(message,"\n","\\n");
+
+   string headers =
+      "Content-Type: application/json\r\n";
+
+   string body =
+      "{\"chat_id\":\"" + TelegramChatID +
+      "\",\"text\":\"" + message + "\"}";
+
+   char postData[];
+   char response[];
+   string responseHeaders;
+
+   int size = StringToCharArray(
+      body,postData,0,WHOLE_ARRAY,CP_UTF8
+   );
+
+   if(size > 0)
+      ArrayResize(postData,size-1);
+
+   ResetLastError();
+
+   int result = WebRequest(
+      "POST",url,headers,10000,
+      postData,response,responseHeaders
+   );
+
+   if(result == -1)
+      Print("Telegram error: ",GetLastError());
+}
+
+//+------------------------------------------------------------------+
+//| END VIPER PHANTOM v4.0                                           |
+//+------------------------------------------------------------------+
